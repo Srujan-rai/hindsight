@@ -2,14 +2,16 @@
 Unit tests for CrossEncoderReranker.rerank() score normalization logic.
 
 Covers:
-1. Passthrough normalization when scores are already in [0, 1].
-2. Sigmoid normalization when scores are logits outside [0, 1].
+1. Passthrough normalization for external (non-local) rerankers with calibrated [0, 1] scores.
+2. Sigmoid normalization for local provider regardless of score range.
 3. Empty candidates returning an empty list without calling predict().
-4. Low-confidence scores are preserved (not inflated by rank normalization).
+4. Low-confidence scores from external rerankers are preserved (not inflated).
+5. Local provider with scores that happen to fall in [0, 1] still gets sigmoid (the key bug fix).
 """
 
 from __future__ import annotations
 
+import math
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -39,11 +41,11 @@ def _make_candidates(n: int) -> list[MergedCandidate]:
     return candidates
 
 
-def _make_cross_encoder(predict_return: list[float]):
+def _make_cross_encoder(predict_return: list[float], provider_name: str = "local"):
     """Return a fake cross-encoder whose `predict` is an AsyncMock."""
     ce = AsyncMock()
     ce.predict = AsyncMock(return_value=predict_return)
-    ce.provider_name = "local"
+    ce.provider_name = provider_name
     ce.initialize = AsyncMock()
     return ce
 
@@ -54,10 +56,10 @@ def _make_cross_encoder(predict_return: list[float]):
 
 
 @pytest.mark.asyncio
-async def test_passthrough_for_0_1_scores():
-    """Scores already in [0, 1] should be passed through as-is."""
+async def test_passthrough_for_external_reranker():
+    """External rerankers (non-local) return calibrated [0,1] scores — pass through as-is."""
     raw_scores = [0.1, 0.5, 0.9]
-    ce = _make_cross_encoder(raw_scores)
+    ce = _make_cross_encoder(raw_scores, provider_name="cohere")
     reranker = CrossEncoderReranker(cross_encoder=ce)
     reranker._initialized = True
 
@@ -65,7 +67,6 @@ async def test_passthrough_for_0_1_scores():
     results = await reranker.rerank("test query", candidates)
 
     assert len(results) == 3
-    # Results sorted by score descending; normalized == raw
     assert results[0].cross_encoder_score == pytest.approx(0.9)
     assert results[0].cross_encoder_score_normalized == pytest.approx(0.9)
     assert results[1].cross_encoder_score == pytest.approx(0.5)
@@ -76,29 +77,52 @@ async def test_passthrough_for_0_1_scores():
 
 
 @pytest.mark.asyncio
-async def test_low_confidence_scores_preserved():
-    """When all candidates have low scores, they should stay low (not inflated)."""
-    # Simulates a recall where no candidate is truly relevant
+async def test_local_provider_in_range_still_gets_sigmoid():
+    """Local model logits that happen to fall in [0,1] must still be sigmoid-mapped.
+
+    This is the key regression: the old range heuristic skipped sigmoid when
+    all scores were in [0,1], treating weak local logits as calibrated probabilities.
+    Logit 0.3 != probability 0.3 — sigmoid(0.3) ≈ 0.574.
+    """
+    raw_scores = [0.3, 0.1, 0.05]
+    ce = _make_cross_encoder(raw_scores, provider_name="local")
+    reranker = CrossEncoderReranker(cross_encoder=ce)
+    reranker._initialized = True
+
+    candidates = _make_candidates(3)
+    results = await reranker.rerank("test query", candidates)
+
+    expected_sigmoid = sorted([1 / (1 + math.exp(-s)) for s in raw_scores], reverse=True)
+    for result, expected in zip(results, expected_sigmoid):
+        assert result.cross_encoder_score_normalized == pytest.approx(expected, rel=1e-6)
+
+    # sigmoid(0.3) ≈ 0.574, not 0.3 — confirms passthrough was NOT used
+    assert results[0].cross_encoder_score_normalized == pytest.approx(
+        1 / (1 + math.exp(-0.3)), rel=1e-6
+    )
+
+
+@pytest.mark.asyncio
+async def test_low_confidence_scores_preserved_external():
+    """External reranker low scores stay low — not inflated to 1.0."""
     raw_scores = [0.0077, 0.0033, 0.0021, 0.0003]
-    ce = _make_cross_encoder(raw_scores)
+    ce = _make_cross_encoder(raw_scores, provider_name="jina")
     reranker = CrossEncoderReranker(cross_encoder=ce)
     reranker._initialized = True
 
     candidates = _make_candidates(4)
     results = await reranker.rerank("test query", candidates)
 
-    # All normalized scores should remain low — not inflated to 1.0
     for result in results:
         assert result.cross_encoder_score_normalized < 0.01
-    # Top candidate stays at its raw score
     assert results[0].cross_encoder_score_normalized == pytest.approx(0.0077)
 
 
 @pytest.mark.asyncio
-async def test_sigmoid_normalization_for_logits():
-    """When scores are outside [0, 1] (logits), sigmoid normalization is used."""
+async def test_sigmoid_normalization_for_local_logits():
+    """Local provider scores outside [0,1] get sigmoid normalization."""
     raw_scores = [2.0, -1.0, 0.0]
-    ce = _make_cross_encoder(raw_scores)
+    ce = _make_cross_encoder(raw_scores, provider_name="local")
     reranker = CrossEncoderReranker(cross_encoder=ce)
     reranker._initialized = True
 
@@ -106,16 +130,12 @@ async def test_sigmoid_normalization_for_logits():
     results = await reranker.rerank("test query", candidates)
 
     assert len(results) == 3
-    import math
-
-    # Results are sorted by weight descending
     expected_sigmoid = [1 / (1 + math.exp(-s)) for s in raw_scores]
     expected_sorted = sorted(expected_sigmoid, reverse=True)
 
     for result, expected in zip(results, expected_sorted):
         assert result.cross_encoder_score_normalized == pytest.approx(expected, rel=1e-6)
 
-    # Verify the highest logit (2.0) maps to the highest normalized score
     assert results[0].cross_encoder_score == pytest.approx(2.0)
     assert results[0].cross_encoder_score_normalized > 0.5
 
@@ -134,10 +154,10 @@ async def test_empty_candidates_returns_empty_without_predict():
 
 
 @pytest.mark.asyncio
-async def test_boundary_scores_passthrough():
-    """Boundary values 0.0 and 1.0 (still in [0,1]) should pass through."""
+async def test_boundary_scores_passthrough_external():
+    """External reranker boundary values 0.0 and 1.0 pass through unchanged."""
     raw_scores = [0.0, 1.0, 0.5]
-    ce = _make_cross_encoder(raw_scores)
+    ce = _make_cross_encoder(raw_scores, provider_name="cohere")
     reranker = CrossEncoderReranker(cross_encoder=ce)
     reranker._initialized = True
 

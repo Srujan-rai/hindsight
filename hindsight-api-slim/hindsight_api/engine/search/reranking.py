@@ -301,14 +301,14 @@ class CrossEncoderReranker:
         def _sigmoid(x: float) -> float:
             return 1 / (1 + np.exp(-x))
 
-        if scores and min(scores) >= 0.0 and max(scores) <= 1.0:
-            # Scores already in [0, 1] — pass through to preserve absolute
-            # confidence signal from calibrated rerankers.
-            normalized_scores = list(scores)
-        else:
-            # Scores are logits (e.g. local sentence-transformers models).
-            # Sigmoid maps (-inf, +inf) to (0, 1).
+        if self.cross_encoder.provider_name == "local":
+            # Local sentence-transformers models return raw logits — apply sigmoid.
             normalized_scores = [_sigmoid(score) for score in scores]
+        else:
+            # External API rerankers (Cohere, Jina, llama.cpp/Qwen, etc.) return
+            # calibrated relevance scores already in [0, 1] — pass through to
+            # preserve absolute confidence signal.
+            normalized_scores = list(scores)
 
         # Create ScoredResult objects with cross-encoder scores
         scored_results = []
