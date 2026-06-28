@@ -91,7 +91,7 @@ def _infer_temporal_date(fact_text: str, event_date: datetime | None) -> str | N
         r"\bthis morning\b": 0,
         r"\bthis afternoon\b": 0,
         r"\bthis evening\b": 0,
-        r"\btonigh?t\b": 0,
+        r"\btonight\b": 0,
         r"\btomorrow\b": 1,
         r"\blast week\b": -7,
         r"\bthis week\b": 0,
